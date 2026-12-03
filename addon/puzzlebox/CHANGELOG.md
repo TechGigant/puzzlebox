@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.2
+
+- Puzzlebox stays connected to MQTT when the broker holds large retained
+  messages, such as Zigbee2MQTT's device list. Before, the connection dropped
+  right after connecting and the log filled with "payload size limit
+  exceeded" warnings every few seconds.
+- A connection error that keeps repeating is logged once instead of on every
+  retry.
+
 ## 0.6.1
 
 - The backpack and the toolbox show blocks at normal size when the canvas is

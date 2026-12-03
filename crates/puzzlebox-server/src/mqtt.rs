@@ -9,7 +9,13 @@ use puzzlebox_engine::{TriggerSink, TriggerSource};
 use puzzlebox_ir::{MqttFilter, Trigger};
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use serde_json::{Value, json};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+
+/// Largest packet accepted from the broker. Zigbee2MQTT's retained `bridge/devices` and
+/// `bridge/definitions` grow with the network and can reach megabytes on big setups.
+const MAX_INCOMING_PACKET: usize = 16 * 1024 * 1024;
+/// Largest packet we send.
+const MAX_OUTGOING_PACKET: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct MqttConfig {
@@ -114,6 +120,10 @@ impl Mqtt {
         let id = format!("puzzlebox-{:08x}", rand::random::<u32>());
         let mut opts = MqttOptions::new(id, cfg.host.clone(), cfg.port);
         opts.set_keep_alive(Duration::from_secs(30));
+        // rumqttc's default 10 KiB cap is far below what brokers carry: Zigbee2MQTT's retained
+        // `bridge/devices` alone is tens of KiB on a small network, and an oversized packet
+        // drops the connection, so it never stays up.
+        opts.set_max_packet_size(MAX_INCOMING_PACKET, MAX_OUTGOING_PACKET);
         if let Some(u) = &cfg.username {
             opts.set_credentials(u.clone(), cfg.password.clone().unwrap_or_default());
         }
@@ -128,21 +138,44 @@ impl Mqtt {
         });
         let weak = std::sync::Arc::downgrade(&this);
         tokio::spawn(async move {
+            // The last error logged, so a broker that keeps failing the same way is reported
+            // once instead of every retry.
+            let mut last_error: Option<String> = None;
             loop {
                 let ev = eventloop.poll().await;
                 let Some(this) = weak.upgrade() else { return };
                 match ev {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                        info!(host = %cfg.host, "MQTT connected");
+                        if last_error.is_none() {
+                            info!(host = %cfg.host, "MQTT connected");
+                        } else {
+                            debug!(host = %cfg.host, "MQTT connected");
+                        }
                         *this.connected_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
                         // Broker sessions are clean: re-subscribe everything.
                         this.subscribed.lock().unwrap_or_else(|p| p.into_inner()).clear();
                         this.sync_subscriptions().await;
                     }
-                    Ok(Event::Incoming(Packet::Publish(p))) => this.deliver(&p.topic, &p.payload, p.retain),
+                    Ok(Event::Incoming(Packet::Publish(p))) => {
+                        if last_error.take().is_some() {
+                            info!(host = %cfg.host, "MQTT connection recovered");
+                        }
+                        this.deliver(&p.topic, &p.payload, p.retain)
+                    }
+                    Ok(Event::Incoming(Packet::PingResp)) => {
+                        if last_error.take().is_some() {
+                            info!(host = %cfg.host, "MQTT connection recovered");
+                        }
+                    }
                     Ok(_) => {}
                     Err(e) => {
-                        warn!("MQTT connection error: {e}");
+                        let msg = e.to_string();
+                        if last_error.as_deref() == Some(msg.as_str()) {
+                            debug!("MQTT connection error (repeated): {msg}");
+                        } else {
+                            warn!("MQTT connection error: {msg}");
+                            last_error = Some(msg);
+                        }
                         *this.connected_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
